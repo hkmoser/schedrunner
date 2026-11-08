@@ -79,16 +79,13 @@ def log(msg: str) -> None:
 
 
 def find_output_dir(subpath: str = OUTPUT_SUBPATH) -> Path:
-    cloudstore = Path.home() / "Library/CloudStorage"
-    for entry in cloudstore.iterdir():
-        if entry.name.startswith(f"GoogleDrive-{GDRIVE_ACCOUNT}"):
-            target = entry / subpath
-            target.mkdir(parents=True, exist_ok=True)
-            return target
-    raise RuntimeError(
-        f"Google Drive not found for {GDRIVE_ACCOUNT}. "
-        "Is Google Drive Desktop installed and signed in?"
-    )
+    """The live Google Drive Desktop folder, with subpath created.
+
+    Shared with the Messages export so all collectors skip the timestamped
+    copies Google Drive leaves behind when it's reconnected.
+    """
+    from export_messages import find_drive_dir
+    return find_drive_dir(subpath, GDRIVE_ACCOUNT)
 
 
 def _require_playwright():

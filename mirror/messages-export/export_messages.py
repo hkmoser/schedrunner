@@ -65,17 +65,46 @@ APPLE_EPOCH = 978307200  # seconds between Unix epoch (1970) and Apple epoch (20
 
 
 # ── Output directory detection ─────────────────────────────────────────────────
-def find_output_dir() -> Path:
+def find_drive_dir(subpath: str, account: str = GDRIVE_ACCOUNT) -> Path:
+    """The live Google Drive Desktop folder for account, with subpath created.
+
+    When Google Drive Desktop is reconnected or reset, it renames the old
+    local folder with a timestamp, e.g. 'GoogleDrive-me@x.com (11-6-26 7:38 PM)',
+    and creates a fresh 'GoogleDrive-me@x.com'. The renamed copy no longer
+    syncs, so it must never be picked: anything written there silently stays
+    on this Mac.
+    """
     cloudstore = Path.home() / "Library/CloudStorage"
-    for entry in cloudstore.iterdir():
-        if entry.name.startswith(f"GoogleDrive-{GDRIVE_ACCOUNT}"):
-            target = entry / OUTPUT_SUBPATH
-            target.mkdir(parents=True, exist_ok=True)
-            return target
+    prefix = f"GoogleDrive-{account}"
+    entries = sorted(e for e in cloudstore.iterdir() if e.name.startswith(prefix)) \
+        if cloudstore.is_dir() else []
+    live = [e for e in entries if e.name == prefix]
+    if not live:
+        # Some setups add a suffix of their own; accept one that isn't a
+        # timestamped leftover like ' (11-6-26 7:38 PM)'.
+        live = [e for e in entries if not re.search(r" \(.*\)$", e.name)]
+    if len(live) == 1:
+        target = live[0] / subpath
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    if entries and not live:
+        raise RuntimeError(
+            f"Only old, disconnected Google Drive folders found for {account} "
+            f"({', '.join(e.name for e in entries)}). Is Google Drive Desktop signed in?"
+        )
+    if len(live) > 1:
+        raise RuntimeError(
+            f"More than one Google Drive folder for {account} "
+            f"({', '.join(e.name for e in live)}); not guessing which one syncs."
+        )
     raise RuntimeError(
-        f"Google Drive not found for {GDRIVE_ACCOUNT}. "
+        f"Google Drive not found for {account}. "
         "Is Google Drive Desktop installed and signed in?"
     )
+
+
+def find_output_dir() -> Path:
+    return find_drive_dir(OUTPUT_SUBPATH)
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────

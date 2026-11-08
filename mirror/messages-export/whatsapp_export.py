@@ -76,16 +76,7 @@ DELETED_MESSAGE_TYPE = 14  # ZTEXT holds an internal ID, not text
 
 # ── Setup ──────────────────────────────────────────────────────────────────────
 def find_output_dir() -> Path:
-    cloudstore = Path.home() / "Library/CloudStorage"
-    for entry in cloudstore.iterdir():
-        if entry.name.startswith(f"GoogleDrive-{em.GDRIVE_ACCOUNT}"):
-            target = entry / OUTPUT_SUBPATH
-            target.mkdir(parents=True, exist_ok=True)
-            return target
-    raise RuntimeError(
-        f"Google Drive not found for {em.GDRIVE_ACCOUNT}. "
-        "Is Google Drive Desktop installed and signed in?"
-    )
+    return em.find_drive_dir(OUTPUT_SUBPATH)
 
 
 def ensure_whatsapp_db_readable() -> None:

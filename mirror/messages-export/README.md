@@ -11,6 +11,7 @@ schedule. Output lands in the Google Drive Desktop sync folder for
 | `whatsapp_export.py` | WhatsApp for Mac (`ChatStorage.sqlite`) + AddressBook | `Private/WhatsApp/*.txt` | stdlib |
 | `email_collector.py` | Gmail via IMAP | `Private/mail/<account>/…json` | stdlib |
 | `gchat_collector.py` | Google Chat (web, scraped) | `Private/Chat/*.jsonl` | playwright |
+| `notifications_export.py` | Notification Center database | `Private/Notifications/*.jsonl` | stdlib |
 
 ## Messages — `export_messages.py`
 Exports iMessage/SMS conversations, resolving contact names from the macOS
@@ -66,6 +67,40 @@ Schedule it with `run_whatsapp_export.sh`. WhatsApp for Mac only receives messag
 while it's open, so a run that finds it closed logs a warning and opens it in
 the background (`WHATSAPP_AUTOLAUNCH=0` turns that off).
 
+## Notifications — `notifications_export.py`
+Archives the notifications that show up on this Mac, including ones mirrored
+from an iPhone. It reads Notification Center's own database
+(`~/Library/Group Containers/group.com.apple.usernoted/db2/db`) and writes one
+JSON Lines file per day to `Private/Notifications/`:
+
+```json
+{"time": "2026-11-29T08:14:02-08:00", "app": "Chase", "bundle_id": "com.chase.sig", "title": "Purchase alert", "subtitle": "", "body": "$42.10 at Cafe", "uuid": "..."}
+```
+
+- **Skipped:** Messages and WhatsApp, since their own exports already have
+  everything. Add more apps in `~/.notifications_export_config.json`:
+  `{"skip_apps": ["com.example.app"]}`. `--probe` lists the bundle IDs.
+- **2FA codes are masked.** In notifications that mention a code, sign-in,
+  verification and so on, the code becomes `[code hidden]` and the line gets
+  `"masked": true`.
+- **Run it often.** Notification Center deletes a notification from its
+  database when you clear it, so an hourly run would miss things.
+  `./install_notifications_launchagent.sh` installs a LaunchAgent that runs the
+  export whenever the database changes, plus every 5 minutes as a backup.
+- A local copy of every day file is kept in `~/.notifications_export/days/`.
+  Drive files are rewritten from it, so online-only files aren't a problem, and
+  if Drive is unavailable the day uploads on the next run.
+
+```bash
+python3 notifications_export.py --probe     # check the database on this macOS; writes nothing
+python3 notifications_export.py --dry-run   # show what would be written
+python3 notifications_export.py             # export new notifications
+./install_notifications_launchagent.sh      # run it automatically
+```
+
+Apple has moved and reshaped this database before. If a macOS update breaks it,
+`--probe` shows the new layout. Needs Full Disk Access, same as the Messages export.
+
 ## Email — `email_collector.py`
 Collects the last week of mail from each Gmail account over IMAP and writes one
 JSON file per message (decoded plain-text body + normalized headers — the most
@@ -107,8 +142,9 @@ python3 gchat_collector.py --full-read    # deep scrape every chat (sends receip
 > Google properties may also conflict with their Terms of Service.
 
 ## Notes
-- Secrets/state (`~/.mail_collector_config.json`, `~/.gchat_collector_profile/`)
-  live outside the repo and are git-ignored.
+- Secrets/state (`~/.mail_collector_config.json`, `~/.gchat_collector_profile/`,
+  `~/.notifications_export/`) live outside the repo and are git-ignored.
+- Tests: `python3 -m unittest discover tests`
 - **Full Disk Access, briefly:** FDA is *not* a Python requirement — it's only
   needed to read Apple's TCC-protected stores (`chat.db`, the AddressBook DB).
   If the process that launches the export (your scheduler, terminal, or IDE)

@@ -3,24 +3,27 @@
 notifications_export.py — Archive macOS notifications to Google Drive.
 
 Reads the Notification Center database kept by usernoted and writes every new
-notification to one JSON Lines file per day:
+notification to one Markdown file per day:
 
-    My Drive/Private/Notifications/2026-11-29.jsonl
+    My Drive/Private/Notifications/2026-11-29.md
 
-    {"time": "2026-11-29T08:14:02-08:00", "app": "Chase", "bundle_id": "com.chase...",
-     "title": "Purchase alert", "subtitle": "", "body": "$42.10 at ...", "uuid": "..."}
+    # Notifications — Sunday, November 29, 2026
+
+    **08:14:02 · Chase** — Purchase alert
+    $42.10 at Cafe
 
 Notification Center isn't an archive: a notification is deleted from the
-database when it's cleared, and old ones are trimmed. So this needs to run
-often. install_notifications_launchagent.sh sets up a LaunchAgent that runs it
-whenever the database changes, plus every 5 minutes as a backstop.
+database when it's cleared (on the Mac or the iPhone) or withdrawn by its app.
+So this runs continuously with --watch; install_notifications_launchagent.sh
+keeps it running.
 
 Messages and WhatsApp are skipped (their exporters already have everything),
 and one-time sign-in codes are replaced with "[code hidden]".
 
-A local copy of every day file is kept in ~/.notifications_export/days/. That
-copy is the source of truth: Drive files are rewritten whole from it, which
-works even when Drive has made a file online-only.
+Every field (bundle ID, thread, UUID) is kept in a JSON Lines copy of each day
+in ~/.notifications_export/days/. That copy is the source of truth: the Drive
+files are rendered from it and rewritten whole, which works even when Drive has
+made a file online-only.
 
 Usage:
     python3 notifications_export.py              # export new notifications
@@ -32,6 +35,7 @@ Needs Full Disk Access, same as the Messages export.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import plistlib
@@ -39,6 +43,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -69,6 +75,10 @@ LOCAL_DAYS  = WORK_DIR / "days"
 TMP_DB      = Path("/tmp/notifications_export_db.sqlite")
 CONFIG_FILE = Path.home() / ".notifications_export_config.json"
 OUTPUT_SUBPATH = "My Drive/Private/Notifications"
+
+# Bump when the Drive files' format changes: the next run rewrites every day.
+#   2: Markdown (.md) instead of JSON Lines (.jsonl)
+DRIVE_FORMAT = 2
 
 # Already archived in full by export_messages.py / whatsapp_export.py.
 # Add more in ~/.notifications_export_config.json: {"skip_apps": ["com.example.app"]}
@@ -295,6 +305,7 @@ def read_records(conn: sqlite3.Connection) -> list[dict]:
             "subtitle": _text(_first(req, "subt", "subtitle")),
             "body": _text(_first(req, "body", "message")),
             "uuid": uuid,
+            "rec_id": row["rec_id"] if "rec_id" in keys else None,
         }
         thread = _text(_first(req, "thre", "threadIdentifier"))
         if thread:
@@ -304,26 +315,82 @@ def read_records(conn: sqlite3.Connection) -> list[dict]:
 
 
 # ── App names ──────────────────────────────────────────────────────────────────
-def lookup_app_name(bundle_id: str) -> str:
-    """The app's display name from its Info.plist, else a guess from the ID."""
-    if sys.platform == "darwin" and bundle_id:
-        try:
-            res = subprocess.run(
-                ["mdfind", f"kMDItemCFBundleIdentifier == '{bundle_id}'"],
-                capture_output=True, text=True, timeout=10)
-            for line in res.stdout.splitlines():
-                info = Path(line) / "Contents/Info.plist"
-                if info.is_file():
-                    with open(info, "rb") as f:
+# macOS's own agents ("_system_center_:com.apple.x") have no app a person would
+# recognise, so they get a plain name.
+SYSTEM_AGENT_NAMES = {
+    "com.apple.tmhelperagent": "Time Machine",
+    "com.apple.diskarbitration.diskarbitrationagent": "Disks",
+}
+
+APP_FOLDERS = [
+    Path("/Applications"), Path("/Applications/Utilities"),
+    Path("/System/Applications"), Path("/System/Applications/Utilities"),
+    Path.home() / "Applications", Path("/System/Library/CoreServices"),
+]
+_installed: dict[str, str] | None = None
+
+
+def installed_apps() -> dict[str, str]:
+    """{lowercased bundle ID: display name} for apps in the usual folders."""
+    global _installed
+    if _installed is None:
+        _installed = {}
+        for folder in APP_FOLDERS:
+            try:
+                apps = list(folder.glob("*.app"))
+            except OSError:
+                continue
+            for app in apps:
+                try:
+                    with open(app / "Contents/Info.plist", "rb") as f:
                         p = plistlib.load(f)
-                    name = p.get("CFBundleDisplayName") or p.get("CFBundleName")
-                    if name:
-                        return str(name)
+                except Exception:
+                    continue
+                bid = p.get("CFBundleIdentifier")
+                name = p.get("CFBundleDisplayName") or p.get("CFBundleName") or app.stem
+                if bid:
+                    _installed.setdefault(str(bid).lower(), str(name))
+    return _installed
+
+
+def _spotlight_name(bundle_id: str) -> str | None:
+    try:
+        res = subprocess.run(
+            ["mdfind", f'kMDItemCFBundleIdentifier == "{bundle_id}"c'],
+            capture_output=True, text=True, timeout=10)
+    except Exception:
+        return None
+    for line in res.stdout.splitlines():
+        try:
+            with open(Path(line) / "Contents/Info.plist", "rb") as f:
+                p = plistlib.load(f)
         except Exception:
-            pass
-    # Apps mirrored from an iPhone aren't installed here: use the ID's last part.
+            continue
+        name = p.get("CFBundleDisplayName") or p.get("CFBundleName")
+        if name:
+            return str(name)
+    return None
+
+
+def lookup_app_name(bundle_id: str) -> str:
+    """The app's display name, else a guess from the bundle ID.
+
+    Tries the app folders first (Tahoe lowercases the IDs it stores, so they're
+    compared ignoring case), then Spotlight for apps installed elsewhere.
+    """
     if not bundle_id:
         return "Unknown app"
+    system = bundle_id.startswith("_system_center_:")
+    bundle_id = bundle_id.split(":", 1)[-1] if system else bundle_id
+    if bundle_id.lower() in SYSTEM_AGENT_NAMES:
+        return SYSTEM_AGENT_NAMES[bundle_id.lower()]
+    if sys.platform == "darwin":
+        name = installed_apps().get(bundle_id.lower()) or _spotlight_name(bundle_id)
+        if name:
+            return name
+    if system:
+        return "macOS"
+    # Apps mirrored from an iPhone aren't installed here: use the ID's last part.
     parts = [p for p in bundle_id.split(".")
              if p.lower() not in {"app", "ios", "iphone", "mobile", "client", "com", "net", "org"}]
     tail = parts[-1] if parts else bundle_id
@@ -336,7 +403,9 @@ def load_state() -> dict:
         s = json.loads(STATE_FILE.read_text())
     except (OSError, ValueError):
         s = {}
-    s.setdefault("seen", [])
+    s.setdefault("seen", {})
+    if isinstance(s["seen"], list):   # older state: just the IDs
+        s["seen"] = {u: None for u in s["seen"]}
     s.setdefault("pending_days", [])
     s.setdefault("app_names", {})
     return s
@@ -350,15 +419,20 @@ def save_state(state: dict) -> None:
 
 
 def load_skip_apps() -> set[str]:
-    skip = set(SKIP_APPS)
+    skip = {b.lower() for b in SKIP_APPS}
     try:
         cfg = json.loads(CONFIG_FILE.read_text())
-        skip |= set(cfg.get("skip_apps", []))
+        skip |= {str(b).lower() for b in cfg.get("skip_apps", [])}
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as e:
         log(f"Note: couldn't read {CONFIG_FILE} ({e}); using the default skip list.")
     return skip
+
+
+def is_skipped(bundle_id: str, skip: set[str]) -> bool:
+    """Bundle IDs are matched ignoring case: Tahoe stores them lowercased."""
+    return (bundle_id or "").lower() in skip
 
 
 # ── Output ─────────────────────────────────────────────────────────────────────
@@ -406,6 +480,43 @@ def append_local(day: str, lines: list[dict]) -> str:
     return text
 
 
+def render_markdown(day: str, lines: list[dict]) -> str:
+    """One day's notifications as the Markdown written to Drive."""
+    try:
+        d = datetime.strptime(day, "%Y-%m-%d")
+        heading = f"{d:%A, %B} {d.day}, {d.year}"
+    except ValueError:
+        heading = day
+    out = [f"# Notifications — {heading}", ""]
+    for l in lines:
+        clock = l["time"][11:19] if l.get("time") else "--:--:--"
+        title = l.get("title") or ("Voicemail" if l.get("bundle_id") == "com.apple.mobilephone" else "")
+        head = f"**{clock} · {l.get('app') or 'Unknown app'}**"
+        out.append(f"{head} — {title}" if title else head)
+        for text in (l.get("subtitle"), l.get("body")):
+            # Blank lines inside a body would split the entry in two.
+            text = "\n".join(x for x in (text or "").splitlines() if x.strip())
+            if text:
+                out.append(text)
+        out.append("")
+    return "\n".join(out)
+
+
+def read_local_day(day: str) -> list[dict]:
+    path = LOCAL_DAYS / f"{day}.jsonl"
+    lines = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        try:
+            lines.append(json.loads(raw))
+        except ValueError:
+            pass
+    return lines
+
+
+def local_days() -> list[str]:
+    return sorted(p.stem for p in LOCAL_DAYS.glob("*.jsonl")) if LOCAL_DAYS.is_dir() else []
+
+
 def upload_days(days: list[str]) -> list[str]:
     """Rewrite these days' Drive files from the local copies. Returns days that failed."""
     if not days:
@@ -418,13 +529,14 @@ def upload_days(days: list[str]) -> list[str]:
     em.enable_dataless_materialization()
     failed = []
     for day in sorted(days):
-        local = LOCAL_DAYS / f"{day}.jsonl"
-        if not local.exists():
+        if not (LOCAL_DAYS / f"{day}.jsonl").exists():
             continue
         try:
-            drive_replace(out_dir / local.name, local.read_text(encoding="utf-8"))
+            drive_replace(out_dir / f"{day}.md", render_markdown(day, read_local_day(day)))
+            # The older JSON Lines version of this day, if there is one.
+            (out_dir / f"{day}.jsonl").unlink(missing_ok=True)
         except OSError as e:
-            log(f"  {local.name}: couldn't write to Drive ({e}); will retry next run.")
+            log(f"  {day}.md: couldn't write to Drive ({e}); will retry next run.")
             failed.append(day)
     return failed
 
@@ -449,7 +561,7 @@ def probe(db: Path) -> None:
         counts[r["bundle_id"]] = counts.get(r["bundle_id"], 0) + 1
     print(f"\nNotifications by app ({len(records)} total):")
     for b, c in sorted(counts.items(), key=lambda x: -x[1]):
-        print(f"  {c:5}  {b or '(unknown)'}{'   [skipped]' if b in skip else ''}")
+        print(f"  {c:5}  {b or '(unknown)'}{'   [skipped]' if is_skipped(b, skip) else ''}")
 
     if "record" in tables and "data" in table_columns(conn, "record"):
         row = conn.execute("SELECT data FROM record ORDER BY rowid DESC LIMIT 1").fetchone()
@@ -460,7 +572,7 @@ def probe(db: Path) -> None:
                 print(f"  req keys: {sorted(d['req'])}")
 
     print("\nNewest 3 (as they'd be written, body cut to 60 chars):")
-    for r in [r for r in records if r["bundle_id"] not in skip][-3:]:
+    for r in [r for r in records if not is_skipped(r["bundle_id"], skip)][-3:]:
         r = mask_notification(r)
         line = to_line(r, r["bundle_id"])
         line["body"] = line["body"][:60]
@@ -469,7 +581,118 @@ def probe(db: Path) -> None:
     TMP_DB.unlink(missing_ok=True)
 
 
+# ── Tracking removals and misses ───────────────────────────────────────────────
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def track_changes(state: dict, records: list[dict], now: float) -> list[dict]:
+    """Events for notifications that left the database, or never got read.
+
+    removed: was in the database last run and isn't now (cleared on the iPhone,
+      withdrawn by its app, or trimmed). lifetime_s is from delivery until this
+      run noticed, so it's at most one poll interval long.
+    missed: record numbers that appeared and disappeared between two runs, so
+      their contents were never read. A number SQLite reuses can hide a miss
+      (when the newest notification is deleted), so this can undercount.
+
+    Updates state["max_rec"].
+    """
+    events = []
+    current = {r["uuid"] for r in records}
+    for uuid, info in state["seen"].items():
+        if uuid in current or not info:
+            continue
+        events.append({"event": "removed", "time": _iso(now), "app": info.get("app"),
+                       "lifetime_s": round(now - info["t"]) if info.get("t") else None})
+
+    ids = {r["rec_id"] for r in records if isinstance(r.get("rec_id"), int)}
+    top = max(ids, default=0)
+    if isinstance(state.get("max_rec"), int) and top > state["max_rec"]:
+        missed = sorted(set(range(state["max_rec"] + 1, top + 1)) - ids)
+        if missed:
+            events.append({"event": "missed", "time": _iso(now),
+                           "count": len(missed), "rec_ids": missed[:50]})
+    if any(isinstance(r.get("rec_id"), int) for r in records) or not records:
+        state["max_rec"] = top
+    return events
+
+
+def write_events(events: list[dict]) -> None:
+    if not events:
+        return
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    with open(WORK_DIR / "events.jsonl", "a", encoding="utf-8") as f:
+        for e in events:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+
+
+def _fmt_secs(s: float) -> str:
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if s >= size:
+            return f"{s / size:.1f}{unit}"
+    return f"{s:.0f}s"
+
+
+def stats() -> None:
+    """Summarise ~/.notifications_export/events.jsonl: how long notifications last, and any misses."""
+    removed, missed = [], 0
+    try:
+        lines = (WORK_DIR / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        lines = []
+    for raw in lines:
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if e.get("event") == "removed" and e.get("lifetime_s") is not None:
+            removed.append(e)
+        elif e.get("event") == "missed":
+            missed += e.get("count", 0)
+    since = json.loads(lines[0]).get("time", "?") if lines else "-"
+    print(f"Since {since}:")
+    print(f"  Missed (came and went between checks): {missed}")
+    print(f"  Removed from Notification Center: {len(removed)}")
+    if not removed:
+        return
+    life = sorted(e["lifetime_s"] for e in removed)
+    print(f"  Time in Notification Center before removal: "
+          f"median {_fmt_secs(life[len(life) // 2])}, shortest {_fmt_secs(life[0])}")
+    for label, limit in (("10 seconds", 10), ("1 minute", 60), ("10 minutes", 600),
+                         ("1 hour", 3600), ("1 day", 86400)):
+        n = sum(1 for x in life if x <= limit)
+        print(f"    gone within {label:>10}: {n:5}  ({100 * n / len(life):.0f}%)")
+    by_app: dict[str, list[int]] = {}
+    for e in removed:
+        by_app.setdefault(e.get("app") or "?", []).append(e["lifetime_s"])
+    print("  By app (count, median):")
+    for app, xs in sorted(by_app.items(), key=lambda x: -len(x[1])):
+        xs.sort()
+        print(f"    {len(xs):5}  {_fmt_secs(xs[len(xs) // 2]):>6}  {app}")
+
+
+# ── Export ─────────────────────────────────────────────────────────────────────
+@contextmanager
+def export_lock():
+    """One export at a time, so a manual run can't collide with --watch."""
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    with open(WORK_DIR / "lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
+
+
 def export(db: Path, dry_run: bool = False) -> int:
+    with export_lock():
+        return _export(db, dry_run)
+
+
+def _export(db: Path, dry_run: bool) -> int:
+    global _installed
+    _installed = None   # pick up apps installed since the last run
     ensure_readable(db)
     state = load_state()
     skip = load_skip_apps()
@@ -482,7 +705,7 @@ def export(db: Path, dry_run: bool = False) -> int:
         conn.close()
         TMP_DB.unlink(missing_ok=True)
 
-    new = [r for r in records if r["uuid"] not in seen and r["bundle_id"] not in skip]
+    new = [r for r in records if r["uuid"] not in seen and not is_skipped(r["bundle_id"], skip)]
     by_day: dict[str, list[dict]] = {}
     for r in new:
         b = r["bundle_id"]
@@ -493,33 +716,92 @@ def export(db: Path, dry_run: bool = False) -> int:
 
     if dry_run:
         for day, lines in sorted(by_day.items()):
-            for l in lines:
-                print(f"{day}.jsonl  " + json.dumps(l, ensure_ascii=False))
+            print(f"── {day}.md (new entries only) ──")
+            print(render_markdown(day, lines))
         log(f"Dry run: {len(new)} new notification(s); nothing written.")
         return 0
 
     for day, lines in by_day.items():
         append_local(day, lines)
 
+    now = time.time()
+    events = track_changes(state, records, now)
+    write_events(events)
+    for e in events:
+        if e["event"] == "missed":
+            log(f"WARNING: {e['count']} notification(s) were deleted before they "
+                f"could be read (record {', '.join(map(str, e['rec_ids'][:10]))}).")
+
     # Everything in the database is now handled (written or skipped). Only what's
     # still there is remembered: once usernoted deletes a notification it never
-    # comes back, so this list stays as small as the database.
-    state["seen"] = sorted({r["uuid"] for r in records})
-    pending = sorted(set(state["pending_days"]) | set(by_day))
+    # comes back, so this stays as small as the database.
+    state["seen"] = {
+        r["uuid"]: state["seen"].get(r["uuid"]) or
+                   {"t": r["when"].timestamp() if r["when"] else now, "app": r["bundle_id"]}
+        for r in records}
+    pending = set(state["pending_days"]) | set(by_day)
+    upgrading = state.get("drive_format") != DRIVE_FORMAT
+    if upgrading:
+        pending |= set(local_days())   # rewrite every day in the new format
+    pending = sorted(pending)
     state["pending_days"] = pending
     save_state(state)
 
     failed = upload_days(pending)
     state["pending_days"] = failed
+    if upgrading and not failed:
+        state["drive_format"] = DRIVE_FORMAT
+        if len(pending) > len(by_day):
+            log(f"Rewrote {len(pending)} day file(s) on Drive as Markdown.")
     save_state(state)
 
     if not new and not failed:
         return 0   # runs on every database change: keep the log quiet
-    skipped = sum(1 for r in records if r["uuid"] not in seen and r["bundle_id"] in skip)
+    skipped = sum(1 for r in records if r["uuid"] not in seen and is_skipped(r["bundle_id"], skip))
     log(f"{len(new)} new notification(s) across {len(by_day)} day file(s)"
         f"{f', {skipped} skipped (Messages/WhatsApp etc.)' if skipped else ''}"
         f"{f'; {len(failed)} day file(s) waiting to upload' if failed else ''}.")
     return 1 if failed else 0
+
+
+# ── Watch mode ─────────────────────────────────────────────────────────────────
+FULL_CHECK_SECS = 300   # export anyway this often, whatever the files say
+RETRY_SECS = 60         # retry uploads / an unreadable database this often
+
+
+def watch(db: Path, interval: float = 2.0, max_loops: int | None = None,
+          sleep=time.sleep) -> None:
+    """Export whenever the database files change. Runs until stopped.
+
+    Checks the size and modified time of the database and its journal every
+    `interval` seconds. That's cheap, and unlike file-change notifications it
+    can't miss the in-place writes SQLite makes to its journal.
+    """
+    log(f"Watching {db} (every {interval:g}s).")
+    last_sig, last_run, pending, loops = None, 0.0, False, 0
+    while max_loops is None or loops < max_loops:
+        loops += 1
+        try:
+            sig = em.source_signature(db)
+        except OSError:
+            sig = None
+        now = time.monotonic()
+        due = (sig != last_sig or now - last_run >= FULL_CHECK_SECS
+               or (pending and now - last_run >= RETRY_SECS))
+        if due:
+            last_run = now
+            try:
+                pending = export(db) == 1
+                last_sig = sig
+            except SystemExit:
+                # Database missing or unreadable; the reason is already logged.
+                sleep(RETRY_SECS)
+                continue
+            except Exception as e:
+                log(f"ERROR during export: {e!r}; retrying.")
+                sleep(RETRY_SECS / 6)
+                continue
+        sleep(interval)
 
 
 def main() -> None:
@@ -528,6 +810,12 @@ def main() -> None:
                     help="show the database layout and samples; write nothing")
     ap.add_argument("--dry-run", action="store_true",
                     help="print new notifications instead of writing them")
+    ap.add_argument("--watch", action="store_true",
+                    help="keep running and export whenever the database changes")
+    ap.add_argument("--interval", type=float, default=2.0,
+                    help="seconds between checks in --watch mode (default 2)")
+    ap.add_argument("--stats", action="store_true",
+                    help="how long notifications last before removal, and any misses")
     ap.add_argument("--db", help="path to the Notification Center database")
     ap.add_argument("--print-db-path", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -538,6 +826,12 @@ def main() -> None:
         return
     if args.probe:
         probe(db)
+        return
+    if args.stats:
+        stats()
+        return
+    if args.watch:
+        watch(db, args.interval)
         return
     try:
         sys.exit(export(db, dry_run=args.dry_run))

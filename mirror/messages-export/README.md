@@ -71,11 +71,24 @@ the background (`WHATSAPP_AUTOLAUNCH=0` turns that off).
 Archives the notifications that show up on this Mac, including ones mirrored
 from an iPhone. It reads Notification Center's own database
 (`~/Library/Group Containers/group.com.apple.usernoted/db2/db`) and writes one
-JSON Lines file per day to `Private/Notifications/`:
+Markdown file per day to `Private/Notifications/`:
 
-```json
-{"time": "2026-11-29T08:14:02-08:00", "app": "Chase", "bundle_id": "com.chase.sig", "title": "Purchase alert", "subtitle": "", "body": "$42.10 at Cafe", "uuid": "..."}
+```markdown
+# Notifications — Friday, November 28, 2026
+
+**17:13:12 · Phone** — +1 (520) 605-7411
+Tucson, AZ
+Missed call
+
+**23:30:10 · Claude** — Mac push notification exporter
+PR #20 watcher built; merge, then install on Mac mini
 ```
+
+Each entry is the time, the app, the title, then the subtitle and body on
+their own lines. Phone entries with no title are voicemails and are labelled
+that way. Every field, including the bundle ID, thread and a unique ID, is kept
+in a JSON Lines copy of each day in `~/.notifications_export/days/` on the Mac;
+the Drive files are rendered from it.
 
 - **Skipped:** Messages and WhatsApp, since their own exports already have
   everything. Add more apps in `~/.notifications_export_config.json`:
@@ -83,19 +96,32 @@ JSON Lines file per day to `Private/Notifications/`:
 - **2FA codes are masked.** In notifications that mention a code, sign-in,
   verification and so on, the code becomes `[code hidden]` and the line gets
   `"masked": true`.
-- **Run it often.** Notification Center deletes a notification from its
-  database when you clear it, so an hourly run would miss things.
-  `./install_notifications_launchagent.sh` installs a LaunchAgent that runs the
-  export whenever the database changes, plus every 5 minutes as a backup.
-- A local copy of every day file is kept in `~/.notifications_export/days/`.
-  Drive files are rewritten from it, so online-only files aren't a problem, and
-  if Drive is unavailable the day uploads on the next run.
+- **It stays running.** Notifications can leave the Mac within seconds:
+  clearing one on your iPhone clears it here too, and apps like WhatsApp
+  withdraw theirs once you've read them elsewhere. A schedule would miss those,
+  so `--watch` checks the size and modified time of the database files every
+  2 seconds and exports as soon as they change. (launchd's own file watching
+  and FSEvents can miss SQLite's in-place journal writes; checking the files
+  can't.) `./install_notifications_launchagent.sh` keeps it running: launchd
+  starts it at login and restarts it if it exits.
+- **It tells you what it misses.** Each notification gets the next record
+  number, so a gap (saw 101, then 104) means 102 and 103 came and went between
+  checks. Those are logged as warnings. Every removal is also recorded with how
+  long the notification lasted; `--stats` summarises them. One blind spot: if
+  the newest notification is deleted before a check, SQLite can reuse its
+  number, so the count can be a little low.
+- **Keep the Mac awake.** It doesn't receive notifications while asleep:
+  System Settings → Energy → Prevent automatic sleeping when the display is off.
+- Drive files are rewritten whole from the local copy, so online-only files
+  aren't a problem, and if Drive is unavailable the day uploads on the next try.
 
 ```bash
 python3 notifications_export.py --probe     # check the database on this macOS; writes nothing
-python3 notifications_export.py --dry-run   # show what would be written
-python3 notifications_export.py             # export new notifications
-./install_notifications_launchagent.sh      # run it automatically
+python3 notifications_export.py --dry-run   # preview the new entries; writes nothing
+python3 notifications_export.py             # export once
+python3 notifications_export.py --watch     # keep running, export on every change
+python3 notifications_export.py --stats     # how long notifications last; anything missed
+./install_notifications_launchagent.sh      # keep --watch running in the background
 ```
 
 Apple has moved and reshaped this database before. If a macOS update breaks it,

@@ -1,11 +1,12 @@
 #!/bin/bash
-# install_notifications_launchagent.sh — run notifications_export.py whenever a
-# notification arrives, headless.
+# install_notifications_launchagent.sh — keep notifications_export.py --watch
+# running in the background, headless.
 #
-# Notification Center deletes a notification from its database when you clear
-# it, so an hourly run would miss things. This LaunchAgent watches the database
-# files and runs the export when they change (at most every 15s), with a run
-# every 5 minutes as a backstop.
+# Notifications can disappear from the Mac within seconds: clearing one on the
+# iPhone clears it here too, and apps withdraw their own once you've read them
+# elsewhere. So instead of a schedule, the exporter stays running, checks the
+# database every 2 seconds and exports whenever it changes. launchd starts it
+# at login and restarts it if it ever exits.
 #
 # Like install_launchagent.sh, it execs the interpreter directly, so Full Disk
 # Access is granted to that interpreter once (path printed at the end). If the
@@ -15,9 +16,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${PYTHON:-$(command -v python3)}"
 PYREAL="$("$PYTHON" -c 'import sys; print(sys.executable)')"
-INTERVAL="${INTERVAL:-300}"   # backstop, in seconds
+INTERVAL="${INTERVAL:-2}"   # seconds between checks
 
-DB="$("$PYREAL" "$SCRIPT_DIR/notifications_export.py" --print-db-path)"
 LABEL="com.joemoser.notifications-export"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/notifications-export.log"
@@ -36,20 +36,16 @@ cat > "$PLIST" <<PLIST_EOF
     <array>
         <string>$PYREAL</string>
         <string>$SCRIPT_DIR/notifications_export.py</string>
+        <string>--watch</string>
+        <string>--interval</string>
+        <string>$INTERVAL</string>
     </array>
-    <key>WatchPaths</key>
-    <array>
-        <string>$DB</string>
-        <string>$DB-wal</string>
-    </array>
-    <key>ThrottleInterval</key>
-    <integer>15</integer>
-    <key>StartInterval</key>
-    <integer>$INTERVAL</integer>
     <key>RunAtLoad</key>
     <true/>
-    <key>ProcessType</key>
-    <string>Background</string>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
     <key>StandardOutPath</key>
     <string>$LOG</string>
     <key>StandardErrorPath</key>
@@ -58,16 +54,19 @@ cat > "$PLIST" <<PLIST_EOF
 </plist>
 PLIST_EOF
 
+# Replaces the earlier version of this agent (same label) if it's installed.
 launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
 
 echo "Installed LaunchAgent: $PLIST"
-echo "  watches $DB"
-echo "  plus a run every ${INTERVAL}s, logging to $LOG"
+echo "  checks every ${INTERVAL}s, restarts if it exits, logs to $LOG"
 echo
 echo "If the log shows a Full Disk Access error, grant FDA to:"
 echo "  $PYREAL"
 echo "  (System Settings → Privacy & Security → Full Disk Access → +;"
 echo "   reveal it with: open -R \"$PYREAL\")"
+echo
+echo "Keep the Mac awake, or notifications stop arriving while it sleeps:"
+echo "  System Settings → Energy → Prevent automatic sleeping when the display is off"
 echo
 echo "To remove later:  launchctl unload \"$PLIST\" && rm \"$PLIST\""
